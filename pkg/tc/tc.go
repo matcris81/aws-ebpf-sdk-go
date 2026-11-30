@@ -58,13 +58,20 @@ func New(interfacePrefix []string) BpfTc {
 
 }
 
-// clsactPresent reports whether link has a qdisc in clsact's place. A failed
-// list reports false, so the caller tries to add clsact.
-func (m *bpfTc) clsactPresent(link netlink.Link) bool {
+// ErrNotClsact is returned when a qdisc other than clsact, such as a plain
+// ingress qdisc, is in clsact's place. It has one filter block and no egress
+// hook, so the second filter would silently replace the first. The attach
+// fails instead.
+var ErrNotClsact = errors.New("qdisc in clsact's place is not clsact")
+
+// clsactPresent reports whether link has a clsact qdisc, and returns
+// ErrNotClsact if another qdisc type is in its place. A failed list reports
+// false with no error, so the caller tries to add clsact.
+func (m *bpfTc) clsactPresent(link netlink.Link) (bool, error) {
 	qdiscs, err := m.qdiscList(link)
 	if err != nil {
 		log.Warnf("Unable to list qdiscs on %s hence try installing: %v", link.Attrs().Name, err)
-		return false
+		return false, nil
 	}
 
 	qdiscHandle := netlink.MakeHandle(constdef.QDISC_HANDLE, 0)
@@ -75,26 +82,31 @@ func (m *bpfTc) clsactPresent(link netlink.Link) bool {
 		}
 		if (attrs.Handle&qdiscHandle) == qdiscHandle && attrs.Parent == netlink.HANDLE_CLSACT {
 			if qdisc.Type() != "clsact" {
-				log.Warnf("%s qdisc on %s is in clsact's place: both hooks share one filter block, so the second hook's filter collides with the first's", qdisc.Type(), link.Attrs().Name)
+				err := fmt.Errorf("%w: found %s on %s", ErrNotClsact, qdisc.Type(), link.Attrs().Name)
+				log.Errorf("%v", err)
+				return false, err
 			}
 			log.Infof("Found qdisc hence don't install again")
-			return true
+			return true, nil
 		}
 	}
 	log.Infof("Qdisc is not enabled hence install")
-	return false
+	return false, nil
 }
 
-// ensureClsact adds the clsact qdisc to link unless a qdisc is in its place. A
-// qdisc another TC user adds there between the list and the add is accepted.
+// ensureClsact adds clsact to link unless it is already there. A clsact added
+// by another TC user in between is accepted; any other qdisc type in its place
+// returns ErrNotClsact.
 func (m *bpfTc) ensureClsact(link netlink.Link, attrs netlink.QdiscAttrs) error {
-	if m.clsactPresent(link) {
-		return nil
+	present, err := m.clsactPresent(link)
+	if err != nil || present {
+		return err
 	}
-	err := netlink.QdiscAdd(&netlink.GenericQdisc{QdiscAttrs: attrs, QdiscType: "clsact"})
+	err = netlink.QdiscAdd(&netlink.GenericQdisc{QdiscAttrs: attrs, QdiscType: "clsact"})
 	if errors.Is(err, unix.EEXIST) {
-		if m.clsactPresent(link) {
-			return nil
+		present, listErr := m.clsactPresent(link)
+		if listErr != nil || present {
+			return listErr
 		}
 		err = fmt.Errorf("%w, and a fresh qdisc list did not show a qdisc in clsact's place", err)
 	}
