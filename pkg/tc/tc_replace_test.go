@@ -248,10 +248,28 @@ func TestTCReplaceClsactAddedDuringAttach(t *testing.T) {
 	}
 }
 
+// ingressQdiscOnly reports whether the only qdisc in clsact's place is the
+// plain ingress qdisc, so the SDK neither replaced it nor added clsact.
+func ingressQdiscOnly(t *testing.T, link netlink.Link) bool {
+	qdiscs, err := netlink.QdiscList(link)
+	require.NoError(t, err)
+	found := false
+	for _, q := range qdiscs {
+		if q.Attrs().Parent != netlink.HANDLE_CLSACT {
+			continue
+		}
+		if q.Type() != "ingress" {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 // An ingress qdisc in clsact's place, present or added during the attach,
-// doesn't fail the call, as before replace existed. Both hooks share its one
-// filter block, so the second replace swaps the first one's program.
-func TestTCReplaceOnIngressQdisc(t *testing.T) {
+// fails attach and replace on both hooks with ErrNotClsact (#830). No filter is
+// added and the qdisc is left in place.
+func TestTCOnIngressQdiscFailsClosed(t *testing.T) {
 	requireRoot(t)
 	for _, race := range []bool{false, true} {
 		name := "present"
@@ -264,24 +282,27 @@ func TestTCReplaceOnIngressQdisc(t *testing.T) {
 			client := New([]string{"eni"})
 			link := linkByName(t, "eni1")
 			require.NoError(t, netlink.QdiscAdd(&netlink.Ingress{QdiscAttrs: netlink.QdiscAttrs{LinkIndex: link.Attrs().Index, Parent: netlink.HANDLE_INGRESS}}))
-			var lastID int
+			fd, _ := loadRetProg(t, tcActOK)
 			for _, h := range replaceHooks {
-				fd, id := loadRetProg(t, tcActOK)
-				if race {
-					missFirstList(client)
+				for _, op := range []struct {
+					name string
+					set  tcSetter
+				}{{"attach", h.attach}, {"replace", h.replace}} {
+					if race {
+						missFirstList(client)
+					}
+					err := op.set(client, "eni1", fd, DUMMY_PROG_NAME)
+					assert.ErrorIs(t, err, ErrNotClsact, "%s %s", h.name, op.name)
 				}
-				require.NoError(t, h.replace(client, "eni1", fd, DUMMY_PROG_NAME))
-				lastID = id
 			}
-			got := filtersAtHandle(t, link, ingressHook)
-			require.Len(t, got, 1)
-			assert.Equal(t, lastID, int(got[0].Id))
+			assert.Empty(t, filtersAtHandle(t, link, ingressHook), "no filter may be added to the ingress block")
+			assert.True(t, ingressQdiscOnly(t, link), "the ingress qdisc must be left in place and no clsact added")
 		})
 	}
 }
 
 // With an ingress qdisc and a u32 filter at priority 1, as the CNI bandwidth
-// plugin sets up, replace fails with EINVAL and leaves the u32 filter alone.
+// plugin sets up, replace fails with ErrNotClsact and leaves the u32 filter alone.
 func TestTCReplaceOnBandwidthPluginQdisc(t *testing.T) {
 	requireRoot(t)
 	setupTest([]string{"eni1"}, t)
@@ -293,7 +314,7 @@ func TestTCReplaceOnBandwidthPluginQdisc(t *testing.T) {
 	fd, _ := loadRetProg(t, tcActOK)
 	for _, h := range replaceHooks {
 		err := h.replace(client, "eni1", fd, DUMMY_PROG_NAME)
-		assert.True(t, errors.Is(err, unix.EINVAL), "%s: got %v", h.name, err)
+		assert.ErrorIs(t, err, ErrNotClsact, "%s", h.name)
 	}
 	filters, err := netlink.FilterList(link, netlink.MakeHandle(0xffff, 0))
 	require.NoError(t, err)
@@ -301,9 +322,42 @@ func TestTCReplaceOnBandwidthPluginQdisc(t *testing.T) {
 	assert.Equal(t, "u32", filters[0].Type())
 }
 
+// clsactPresent, without root: a fake qdisc list stands in for the kernel.
+func TestClsactPresentClassifiesQdisc(t *testing.T) {
+	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 7, Name: "eni1"}}
+	inPlace := netlink.QdiscAttrs{LinkIndex: 7, Handle: netlink.MakeHandle(constdef.QDISC_HANDLE, 0), Parent: netlink.HANDLE_CLSACT}
+	otherLink := inPlace
+	otherLink.LinkIndex = 8
+	cases := []struct {
+		name        string
+		qdiscs      []netlink.Qdisc
+		listErr     error
+		wantPresent bool
+		wantErr     error
+	}{
+		{"clsact", []netlink.Qdisc{&netlink.GenericQdisc{QdiscAttrs: inPlace, QdiscType: "clsact"}}, nil, true, nil},
+		{"plain ingress", []netlink.Qdisc{&netlink.Ingress{QdiscAttrs: inPlace}}, nil, false, ErrNotClsact},
+		{"no qdisc", nil, nil, false, nil},
+		{"ingress on another link", []netlink.Qdisc{&netlink.Ingress{QdiscAttrs: otherLink}}, nil, false, nil},
+		{"list fails", nil, errors.New("boom"), false, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &bpfTc{qdiscList: func(netlink.Link) ([]netlink.Qdisc, error) { return tc.qdiscs, tc.listErr }}
+			present, err := m.clsactPresent(link)
+			assert.Equal(t, tc.wantPresent, present)
+			if tc.wantErr != nil {
+				assert.ErrorIs(t, err, tc.wantErr)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
 // When the qdisc list keeps failing, the SDK still adds clsact if it is
-// missing. If clsact is there, the add's EEXIST can't be confirmed, so the call
-// fails and the existing filter stays.
+// missing. If a qdisc is already there, the add's EEXIST can't be confirmed, so
+// the call fails and nothing is changed.
 func TestTCReplaceQdiscListFails(t *testing.T) {
 	requireRoot(t)
 	failList := func(client BpfTc) {
@@ -333,6 +387,24 @@ func TestTCReplaceQdiscListFails(t *testing.T) {
 		got := filtersAtHandle(t, linkByName(t, "eni1"), ingressHook)
 		require.Len(t, got, 1)
 		assert.Equal(t, idA, int(got[0].Id))
+	})
+	// With an ingress qdisc in clsact's place the add also gets EEXIST, and
+	// the SDK can't tell it from clsact without a list, so it fails closed
+	// with the EEXIST error rather than ErrNotClsact.
+	t.Run("ingress qdisc present", func(t *testing.T) {
+		setupTest([]string{"eni1"}, t)
+		defer teardownTest([]string{"eni1"}, t)
+		client := New([]string{"eni"})
+		link := linkByName(t, "eni1")
+		require.NoError(t, netlink.QdiscAdd(&netlink.Ingress{QdiscAttrs: netlink.QdiscAttrs{LinkIndex: link.Attrs().Index, Parent: netlink.HANDLE_INGRESS}}))
+		fd, _ := loadRetProg(t, tcActOK)
+		failList(client)
+		for _, h := range replaceHooks {
+			err := h.replace(client, "eni1", fd, DUMMY_PROG_NAME)
+			assert.ErrorIs(t, err, unix.EEXIST, "%s", h.name)
+		}
+		assert.Empty(t, filtersAtHandle(t, link, ingressHook), "no filter may be added to the ingress block")
+		assert.True(t, ingressQdiscOnly(t, link), "the ingress qdisc must be left in place and no clsact added")
 	})
 }
 
