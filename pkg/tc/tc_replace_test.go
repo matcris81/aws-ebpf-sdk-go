@@ -266,10 +266,12 @@ func ingressQdiscOnly(t *testing.T, link netlink.Link) bool {
 	return found
 }
 
-// An ingress qdisc in clsact's place, present or added during the attach,
-// fails attach and replace on both hooks with ErrNotClsact (#830). No filter is
-// added and the qdisc is left in place.
-func TestTCOnIngressQdiscFailsClosed(t *testing.T) {
+// An ingress qdisc in clsact's place, present or added during the attach, has
+// the host ingress hook only (#830). Attach and replace on the host egress hook
+// fail with ErrNotClsact and leave the block alone, both before and after the
+// host ingress filter is there. Attach and replace on the host ingress hook use
+// the ingress qdisc's block. The qdisc is left in place and no clsact is added.
+func TestTCOnIngressQdiscHostIngressHookOnly(t *testing.T) {
 	requireRoot(t)
 	for _, race := range []bool{false, true} {
 		name := "present"
@@ -282,27 +284,68 @@ func TestTCOnIngressQdiscFailsClosed(t *testing.T) {
 			client := New([]string{"eni"})
 			link := linkByName(t, "eni1")
 			require.NoError(t, netlink.QdiscAdd(&netlink.Ingress{QdiscAttrs: netlink.QdiscAttrs{LinkIndex: link.Attrs().Index, Parent: netlink.HANDLE_INGRESS}}))
-			fd, _ := loadRetProg(t, tcActOK)
-			for _, h := range replaceHooks {
-				for _, op := range []struct {
-					name string
-					set  tcSetter
-				}{{"attach", h.attach}, {"replace", h.replace}} {
-					if race {
-						missFirstList(client)
-					}
-					err := op.set(client, "eni1", fd, DUMMY_PROG_NAME)
-					assert.ErrorIs(t, err, ErrNotClsact, "%s %s", h.name, op.name)
+			egressFD, _ := loadRetProg(t, tcActOK)
+			ingressFD, _ := loadRetProg(t, tcActOK)
+			swapFD, swapID := loadRetProg(t, tcActOK)
+			set := func(op tcSetter, fd int) error {
+				if race {
+					missFirstList(client)
 				}
+				return op(client, "eni1", fd, DUMMY_PROG_NAME)
 			}
-			assert.Empty(t, filtersAtHandle(t, link, ingressHook), "no filter may be added to the ingress block")
+			egressFails := func(when string) {
+				assert.ErrorIs(t, set(egressAttach, egressFD), ErrNotClsact, "host egress attach %s", when)
+				assert.ErrorIs(t, set(egressReplace, egressFD), ErrNotClsact, "host egress replace %s", when)
+			}
+
+			// aws-network-policy-agent tries the host egress hook first.
+			egressFails("before the host ingress filter")
+			assert.Empty(t, filtersAtHandle(t, link, ingressHook), "a host egress attempt must not add a filter")
+
+			require.NoError(t, set(ingressAttach, ingressFD))
+			require.NoError(t, set(ingressReplace, swapFD))
+			egressFails("after the host ingress filter")
+
+			got := filtersAtHandle(t, link, ingressHook)
+			require.Len(t, got, 1)
+			assert.Equal(t, swapID, int(got[0].Id), "a host egress attempt must not replace the host ingress filter")
 			assert.True(t, ingressQdiscOnly(t, link), "the ingress qdisc must be left in place and no clsact added")
 		})
 	}
 }
 
+// On an ingress qdisc the host egress lookups, which would resolve to its one
+// block, don't see the host ingress filter: TCEgressDetach and a pod ingress
+// cleanup leave it alone, and GetAllAttachedProgIds reports no pod ingress
+// program. The host ingress side works as usual.
+func TestTCEgressLookupsOnIngressQdisc(t *testing.T) {
+	requireRoot(t)
+	setupTest([]string{"eni1"}, t)
+	defer teardownTest([]string{"eni1"}, t)
+	client := New([]string{"eni"})
+	link := linkByName(t, "eni1")
+	require.NoError(t, netlink.QdiscAdd(&netlink.Ingress{QdiscAttrs: netlink.QdiscAttrs{LinkIndex: link.Attrs().Index, Parent: netlink.HANDLE_INGRESS}}))
+	fd, id := loadRetProg(t, tcActOK)
+	require.NoError(t, client.TCIngressAttach("eni1", fd, DUMMY_PROG_NAME))
+
+	podIngress, podEgress, err := client.GetAllAttachedProgIds()
+	require.NoError(t, err)
+	assert.NotContains(t, podIngress, "eni1", "no pod ingress program without a host egress hook")
+	assert.Equal(t, id, podEgress["eni1"])
+
+	assert.Error(t, client.TCEgressDetach("eni1"))
+	require.Len(t, filtersAtHandle(t, link, ingressHook), 1, "host egress detach must not remove the host ingress filter")
+	require.NoError(t, client.CleanupQdiscs(true, false))
+	require.Len(t, filtersAtHandle(t, link, ingressHook), 1, "pod ingress cleanup must not remove the host ingress filter")
+
+	require.NoError(t, client.TCIngressDetach("eni1"))
+	assert.Empty(t, filtersAtHandle(t, link, ingressHook))
+}
+
 // With an ingress qdisc and a u32 filter at priority 1, as the CNI bandwidth
-// plugin sets up, replace fails with ErrNotClsact and leaves the u32 filter alone.
+// plugin sets up, replace on the host ingress hook gets EINVAL from the kernel,
+// since a priority holds one filter kind, and on the host egress hook fails
+// with ErrNotClsact. The u32 filter is left alone.
 func TestTCReplaceOnBandwidthPluginQdisc(t *testing.T) {
 	requireRoot(t)
 	setupTest([]string{"eni1"}, t)
@@ -312,9 +355,10 @@ func TestTCReplaceOnBandwidthPluginQdisc(t *testing.T) {
 	require.NoError(t, netlink.QdiscAdd(&netlink.Ingress{QdiscAttrs: netlink.QdiscAttrs{LinkIndex: link.Attrs().Index, Parent: netlink.HANDLE_INGRESS}}))
 	require.NoError(t, netlink.FilterAdd(&netlink.U32{FilterAttrs: netlink.FilterAttrs{LinkIndex: link.Attrs().Index, Parent: netlink.MakeHandle(0xffff, 0), Priority: 1, Protocol: unix.ETH_P_ALL}, ClassId: netlink.MakeHandle(1, 1)}))
 	fd, _ := loadRetProg(t, tcActOK)
+	want := map[uint32]error{ingressHook: unix.EINVAL, egressHook: ErrNotClsact}
 	for _, h := range replaceHooks {
 		err := h.replace(client, "eni1", fd, DUMMY_PROG_NAME)
-		assert.ErrorIs(t, err, ErrNotClsact, "%s", h.name)
+		assert.ErrorIs(t, err, want[h.hook], "%s", h.name)
 	}
 	filters, err := netlink.FilterList(link, netlink.MakeHandle(0xffff, 0))
 	require.NoError(t, err)
@@ -322,35 +366,45 @@ func TestTCReplaceOnBandwidthPluginQdisc(t *testing.T) {
 	assert.Equal(t, "u32", filters[0].Type())
 }
 
-// clsactPresent, without root: a fake qdisc list stands in for the kernel.
+// clsactPresent and egressHookMissing, without root: a fake qdisc list stands
+// in for the kernel.
 func TestClsactPresentClassifiesQdisc(t *testing.T) {
 	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 7, Name: "eni1"}}
 	inPlace := netlink.QdiscAttrs{LinkIndex: 7, Handle: netlink.MakeHandle(constdef.QDISC_HANDLE, 0), Parent: netlink.HANDLE_CLSACT}
 	otherLink := inPlace
 	otherLink.LinkIndex = 8
+	clsact := []netlink.Qdisc{&netlink.GenericQdisc{QdiscAttrs: inPlace, QdiscType: "clsact"}}
+	ingress := []netlink.Qdisc{&netlink.Ingress{QdiscAttrs: inPlace}}
+	other := []netlink.Qdisc{&netlink.GenericQdisc{QdiscAttrs: inPlace, QdiscType: "other"}}
 	cases := []struct {
-		name        string
-		qdiscs      []netlink.Qdisc
-		listErr     error
-		wantPresent bool
-		wantErr     error
+		name               string
+		qdiscs             []netlink.Qdisc
+		listErr            error
+		hook               uint32
+		wantPresent        bool
+		wantErr            error
+		wantEgressHookGone bool
 	}{
-		{"clsact", []netlink.Qdisc{&netlink.GenericQdisc{QdiscAttrs: inPlace, QdiscType: "clsact"}}, nil, true, nil},
-		{"plain ingress", []netlink.Qdisc{&netlink.Ingress{QdiscAttrs: inPlace}}, nil, false, ErrNotClsact},
-		{"no qdisc", nil, nil, false, nil},
-		{"ingress on another link", []netlink.Qdisc{&netlink.Ingress{QdiscAttrs: otherLink}}, nil, false, nil},
-		{"list fails", nil, errors.New("boom"), false, nil},
+		{"clsact, host ingress hook", clsact, nil, ingressHook, true, nil, false},
+		{"clsact, host egress hook", clsact, nil, egressHook, true, nil, false},
+		{"plain ingress, host ingress hook", ingress, nil, ingressHook, true, nil, true},
+		{"plain ingress, host egress hook", ingress, nil, egressHook, false, ErrNotClsact, true},
+		{"other qdisc, host ingress hook", other, nil, ingressHook, false, ErrNotClsact, true},
+		{"no qdisc", nil, nil, egressHook, false, nil, false},
+		{"ingress on another link", []netlink.Qdisc{&netlink.Ingress{QdiscAttrs: otherLink}}, nil, egressHook, false, nil, false},
+		{"list fails", nil, errors.New("boom"), egressHook, false, nil, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			m := &bpfTc{qdiscList: func(netlink.Link) ([]netlink.Qdisc, error) { return tc.qdiscs, tc.listErr }}
-			present, err := m.clsactPresent(link)
+			present, err := m.clsactPresent(link, tc.hook)
 			assert.Equal(t, tc.wantPresent, present)
 			if tc.wantErr != nil {
 				assert.ErrorIs(t, err, tc.wantErr)
 			} else {
 				assert.NoError(t, err)
 			}
+			assert.Equal(t, tc.wantEgressHookGone, m.egressHookMissing(link), "egressHookMissing")
 		})
 	}
 }

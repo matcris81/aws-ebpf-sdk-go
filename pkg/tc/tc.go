@@ -58,22 +58,27 @@ func New(interfacePrefix []string) BpfTc {
 
 }
 
-// ErrNotClsact is returned when a qdisc other than clsact, such as a plain
-// ingress qdisc, is in clsact's place. It has one filter block and no egress
-// hook, so the second filter would silently replace the first. The attach
+// ErrNotClsact is returned when a qdisc other than clsact is in clsact's place
+// and has no hook for the filter. A plain ingress qdisc has one filter block,
+// on the host ingress hook, and no host egress hook: a host egress filter would
+// land in that block and silently replace the host ingress filter. The attach
 // fails instead.
 var ErrNotClsact = errors.New("qdisc in clsact's place is not clsact")
 
-// clsactPresent reports whether link has a clsact qdisc, and returns
-// ErrNotClsact if another qdisc type is in its place. A failed list reports
-// false with no error, so the caller tries to add clsact.
-func (m *bpfTc) clsactPresent(link netlink.Link) (bool, error) {
+func hookName(filterParent uint32) string {
+	if filterParent == uint32(netlink.HANDLE_MIN_EGRESS) {
+		return "host egress"
+	}
+	return "host ingress"
+}
+
+// qdiscInClsactPlace returns the type of the qdisc in clsact's place on link,
+// or "" if there is none. A failed list returns "" and the error.
+func (m *bpfTc) qdiscInClsactPlace(link netlink.Link) (string, error) {
 	qdiscs, err := m.qdiscList(link)
 	if err != nil {
-		log.Warnf("Unable to list qdiscs on %s hence try installing: %v", link.Attrs().Name, err)
-		return false, nil
+		return "", err
 	}
-
 	qdiscHandle := netlink.MakeHandle(constdef.QDISC_HANDLE, 0)
 	for _, qdisc := range qdiscs {
 		attrs := qdisc.Attrs()
@@ -81,30 +86,62 @@ func (m *bpfTc) clsactPresent(link netlink.Link) (bool, error) {
 			continue
 		}
 		if (attrs.Handle&qdiscHandle) == qdiscHandle && attrs.Parent == netlink.HANDLE_CLSACT {
-			if qdisc.Type() != "clsact" {
-				err := fmt.Errorf("%w: found %s on %s", ErrNotClsact, qdisc.Type(), link.Attrs().Name)
-				log.Errorf("%v", err)
-				return false, err
-			}
-			log.Infof("Found qdisc hence don't install again")
-			return true, nil
+			return qdisc.Type(), nil
 		}
 	}
-	log.Infof("Qdisc is not enabled hence install")
-	return false, nil
+	return "", nil
 }
 
-// ensureClsact adds clsact to link unless it is already there. A clsact added
-// by another TC user in between is accepted; any other qdisc type in its place
-// returns ErrNotClsact.
-func (m *bpfTc) ensureClsact(link netlink.Link, attrs netlink.QdiscAttrs) error {
-	present, err := m.clsactPresent(link)
+// clsactPresent reports whether link has a qdisc in clsact's place with
+// filterParent's hook: clsact for either hook, or a plain ingress qdisc for the
+// host ingress hook. Any other case of a qdisc there returns ErrNotClsact. A
+// failed list reports false with no error, so the caller tries to add clsact.
+func (m *bpfTc) clsactPresent(link netlink.Link, filterParent uint32) (bool, error) {
+	name := link.Attrs().Name
+	qdiscType, err := m.qdiscInClsactPlace(link)
+	if err != nil {
+		log.Warnf("Unable to list qdiscs on %s hence try installing: %v", name, err)
+		return false, nil
+	}
+	switch {
+	case qdiscType == "":
+		log.Infof("Qdisc is not enabled hence install")
+		return false, nil
+	case qdiscType == "clsact":
+		log.Infof("Found qdisc hence don't install again")
+		return true, nil
+	case qdiscType == "ingress" && filterParent == uint32(netlink.HANDLE_MIN_INGRESS):
+		log.Warnf("ingress qdisc on %s is in clsact's place: attaching to its host ingress hook; it has no host egress hook", name)
+		return true, nil
+	default:
+		err := fmt.Errorf("%w: found %s on %s, which has no %s hook; the tool that added it must use clsact instead",
+			ErrNotClsact, qdiscType, name, hookName(filterParent))
+		log.Errorf("%v", err)
+		return false, err
+	}
+}
+
+// egressHookMissing reports whether a qdisc other than clsact, such as a plain
+// ingress qdisc, is in clsact's place on link. It has no host egress hook, and
+// the kernel resolves the host egress parent to its one block, so a host
+// egress lookup there would find the host ingress filter. A failed list
+// reports false, so the lookup goes ahead as before.
+func (m *bpfTc) egressHookMissing(link netlink.Link) bool {
+	qdiscType, err := m.qdiscInClsactPlace(link)
+	return err == nil && qdiscType != "" && qdiscType != "clsact"
+}
+
+// ensureClsact makes sure link has a qdisc with filterParent's hook, adding
+// clsact unless clsactPresent finds one. A clsact added by another TC user in
+// between is accepted; a qdisc without the hook returns ErrNotClsact.
+func (m *bpfTc) ensureClsact(link netlink.Link, attrs netlink.QdiscAttrs, filterParent uint32) error {
+	present, err := m.clsactPresent(link, filterParent)
 	if err != nil || present {
 		return err
 	}
 	err = netlink.QdiscAdd(&netlink.GenericQdisc{QdiscAttrs: attrs, QdiscType: "clsact"})
 	if errors.Is(err, unix.EEXIST) {
-		present, listErr := m.clsactPresent(link)
+		present, listErr := m.clsactPresent(link, filterParent)
 		if listErr != nil || present {
 			return listErr
 		}
@@ -158,7 +195,7 @@ func (m *bpfTc) setFilter(interfaceName string, filterParent uint32, progFD int,
 		Parent:    netlink.HANDLE_CLSACT,
 	}
 
-	if err := m.ensureClsact(intf, attrs); err != nil {
+	if err := m.ensureClsact(intf, attrs, filterParent); err != nil {
 		return err
 	}
 
@@ -260,6 +297,12 @@ func (m *bpfTc) TCEgressDetach(interfaceName string) error {
 		return err
 	}
 
+	// Without a host egress hook, the filter this lookup would find is the
+	// host ingress one; deleting it would remove the other direction's program.
+	if m.egressHookMissing(intf) {
+		return fmt.Errorf("no active filter to detach-%s: qdisc in clsact's place has no host egress hook", interfaceName)
+	}
+
 	//Currently supports only one handle, in future we might need to cache the handle
 	filterHandle := uint32(0x1)
 	filterParent := uint32(netlink.HANDLE_MIN_EGRESS)
@@ -331,6 +374,11 @@ func (m *bpfTc) CleanupQdiscs(podIngressCleanup bool, podEgressCleanup bool) err
 
 func (m *bpfTc) getAttachedProgId(link netlink.Link, filterParent uint32) int {
 	linkName := link.Attrs().Name
+	// As in TCEgressDetach: the host ingress filter is all a host egress lookup
+	// would find without a host egress hook.
+	if filterParent == uint32(netlink.HANDLE_MIN_EGRESS) && m.egressHookMissing(link) {
+		return 0
+	}
 	filters, err := netlink.FilterList(link, filterParent)
 	if err != nil {
 		log.Errorf("failed to list filters for: %s ", linkName, err)
